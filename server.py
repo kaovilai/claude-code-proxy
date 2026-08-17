@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 import re
 from datetime import datetime
 import sys
+import threading
 
 # Load environment variables from .env file
 load_dotenv()
@@ -161,27 +162,31 @@ _adc_cache: Dict[str, Any] = {"attempted": False, "credentials": None, "project"
 # Cache for the Claude models available on Vertex AI
 _vertex_claude_models_cache: Dict[str, Any] = {"models": [], "expires_at": 0.0}
 
+# Guards both caches above (reentrant: refreshing models also loads credentials)
+_vertex_cache_lock = threading.RLock()
+
 
 def get_adc_credentials():
     """Load (once) the Google Application Default Credentials and project."""
-    if not _adc_cache["attempted"]:
-        _adc_cache["attempted"] = True
-        try:
-            import google.auth
+    with _vertex_cache_lock:
+        if not _adc_cache["attempted"]:
+            _adc_cache["attempted"] = True
+            try:
+                import google.auth
 
-            credentials, project = google.auth.default(scopes=[VERTEX_SCOPE])
-            _adc_cache["credentials"] = credentials
-            _adc_cache["project"] = project
-            logger.debug(f"Loaded ADC credentials for project: {project}")
-        except Exception as e:
-            logger.warning(f"Could not load Application Default Credentials: {e}")
+                credentials, project = google.auth.default(scopes=[VERTEX_SCOPE])
+                _adc_cache["credentials"] = credentials
+                _adc_cache["project"] = project
+                logger.debug(f"Loaded ADC credentials for project: {project}")
+            except Exception as e:
+                logger.warning(f"Could not load Application Default Credentials: {e}")
 
-    return _adc_cache["credentials"], _adc_cache["project"]
+        return _adc_cache["credentials"], _adc_cache["project"]
 
 
 def get_vertex_project() -> Optional[str]:
     """Return the Vertex AI project, falling back to the ADC project."""
-    if VERTEX_PROJECT and VERTEX_PROJECT != "unset":
+    if VERTEX_PROJECT:
         return VERTEX_PROJECT
 
     _, project = get_adc_credentials()
@@ -190,9 +195,7 @@ def get_vertex_project() -> Optional[str]:
 
 def get_vertex_location() -> str:
     """Return the Vertex AI location (defaults to the global endpoint)."""
-    if VERTEX_LOCATION and VERTEX_LOCATION != "unset":
-        return VERTEX_LOCATION
-    return "global"
+    return VERTEX_LOCATION or "global"
 
 
 def get_vertex_api_host(location: str) -> str:
@@ -284,38 +287,41 @@ def get_vertex_claude_models(force_refresh: bool = False) -> List[str]:
     list.
     """
     now = time.time()
-    if (
-        not force_refresh
-        and _vertex_claude_models_cache["models"]
-        and now < _vertex_claude_models_cache["expires_at"]
-    ):
-        return _vertex_claude_models_cache["models"]
+    with _vertex_cache_lock:
+        if (
+            not force_refresh
+            and _vertex_claude_models_cache["models"]
+            and now < _vertex_claude_models_cache["expires_at"]
+        ):
+            return _vertex_claude_models_cache["models"]
 
-    models: List[str] = []
-    try:
-        models = fetch_vertex_claude_models()
-        if models:
-            logger.debug(
-                f"Discovered {len(models)} Claude models on Vertex AI ({get_vertex_location()})"
+        models: List[str] = []
+        try:
+            models = fetch_vertex_claude_models()
+            if models:
+                logger.debug(
+                    f"Discovered {len(models)} Claude models on Vertex AI ({get_vertex_location()})"
+                )
+        except Exception as e:
+            logger.warning(
+                f"Could not list Claude models from Vertex AI, falling back to known models: {e}"
             )
-    except Exception as e:
-        logger.warning(
-            f"Could not list Claude models from Vertex AI, falling back to known models: {e}"
+
+        if not models:
+            models = [
+                model
+                for model in getattr(litellm, "vertex_anthropic_models", [])
+                if model.startswith("claude")
+            ]
+
+        if not models:
+            models = list(FALLBACK_VERTEX_CLAUDE_MODELS)
+
+        _vertex_claude_models_cache["models"] = models
+        _vertex_claude_models_cache["expires_at"] = (
+            time.time() + VERTEX_MODELS_CACHE_TTL
         )
-
-    if not models:
-        models = [
-            model
-            for model in getattr(litellm, "vertex_anthropic_models", [])
-            if model.startswith("claude")
-        ]
-
-    if not models:
-        models = list(FALLBACK_VERTEX_CLAUDE_MODELS)
-
-    _vertex_claude_models_cache["models"] = models
-    _vertex_claude_models_cache["expires_at"] = now + VERTEX_MODELS_CACHE_TTL
-    return models
+        return models
 
 
 def split_model_version(model_id: str) -> tuple:
