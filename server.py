@@ -91,8 +91,9 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 # Get Vertex AI project and location from environment (if set)
-VERTEX_PROJECT = os.environ.get("VERTEX_PROJECT", "unset")
-VERTEX_LOCATION = os.environ.get("VERTEX_LOCATION", "unset")
+# When unset, the project is discovered from Application Default Credentials (ADC)
+VERTEX_PROJECT = os.environ.get("VERTEX_PROJECT")
+VERTEX_LOCATION = os.environ.get("VERTEX_LOCATION") or "global"
 
 # Option to use Gemini API key instead of ADC for Vertex AI
 USE_VERTEX_AUTH = os.environ.get("USE_VERTEX_AUTH", "False").lower() == "true"
@@ -126,6 +127,340 @@ OPENAI_MODELS = [
 
 # List of Gemini models
 GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro"]
+
+# Vertex AI serves Claude models through the "anthropic" publisher
+VERTEX_ANTHROPIC_PUBLISHER = "anthropic"
+
+# OAuth scope required to talk to the Vertex AI API with ADC
+VERTEX_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+
+# How long (in seconds) the dynamically discovered Vertex model list is cached
+VERTEX_MODELS_CACHE_TTL = int(os.environ.get("VERTEX_MODELS_CACHE_TTL", "3600"))
+
+# Last resort list of Claude models on Vertex AI, only used when neither the
+# Vertex AI publisher API nor LiteLLM can provide one
+FALLBACK_VERTEX_CLAUDE_MODELS = [
+    "claude-3-5-haiku@20241022",
+    "claude-3-7-sonnet@20250219",
+    "claude-haiku-4-5@20251001",
+    "claude-opus-4-1@20250805",
+    "claude-sonnet-4@20250514",
+    "claude-sonnet-4-5@20250929",
+]
+
+# Claude model families, ordered from the largest to the smallest
+CLAUDE_MODEL_FAMILIES = ["opus", "sonnet", "haiku"]
+
+# Matches the date suffix Anthropic uses (claude-sonnet-4-5-20250929), which
+# Vertex AI expresses as a version (claude-sonnet-4-5@20250929)
+CLAUDE_VERSION_SUFFIX_PATTERN = re.compile(r"^(?P<base>.+)-(?P<version>\d{8})$")
+
+# Application Default Credentials are loaded lazily and cached
+_adc_cache: Dict[str, Any] = {"attempted": False, "credentials": None, "project": None}
+
+# Cache for the Claude models available on Vertex AI
+_vertex_claude_models_cache: Dict[str, Any] = {"models": [], "expires_at": 0.0}
+
+
+def get_adc_credentials():
+    """Load (once) the Google Application Default Credentials and project."""
+    if not _adc_cache["attempted"]:
+        _adc_cache["attempted"] = True
+        try:
+            import google.auth
+
+            credentials, project = google.auth.default(scopes=[VERTEX_SCOPE])
+            _adc_cache["credentials"] = credentials
+            _adc_cache["project"] = project
+            logger.debug(f"Loaded ADC credentials for project: {project}")
+        except Exception as e:
+            logger.warning(f"Could not load Application Default Credentials: {e}")
+
+    return _adc_cache["credentials"], _adc_cache["project"]
+
+
+def get_vertex_project() -> Optional[str]:
+    """Return the Vertex AI project, falling back to the ADC project."""
+    if VERTEX_PROJECT and VERTEX_PROJECT != "unset":
+        return VERTEX_PROJECT
+
+    _, project = get_adc_credentials()
+    return project
+
+
+def get_vertex_location() -> str:
+    """Return the Vertex AI location (defaults to the global endpoint)."""
+    if VERTEX_LOCATION and VERTEX_LOCATION != "unset":
+        return VERTEX_LOCATION
+    return "global"
+
+
+def get_vertex_api_host(location: str) -> str:
+    """Return the Vertex AI hostname serving the given location."""
+    if not location or location == "global":
+        return "aiplatform.googleapis.com"
+    return f"{location}-aiplatform.googleapis.com"
+
+
+def apply_vertex_credentials(litellm_request: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the Vertex AI project/location (from env or ADC) to a LiteLLM request."""
+    project = get_vertex_project()
+    if project:
+        litellm_request["vertex_project"] = project
+    else:
+        logger.warning(
+            "⚠️ No Vertex AI project configured or discoverable from ADC. Set VERTEX_PROJECT."
+        )
+    litellm_request["vertex_location"] = get_vertex_location()
+    return litellm_request
+
+
+def publisher_model_to_model_id(publisher_model: Dict[str, Any]) -> Optional[str]:
+    """Extract the `model@version` id from a Vertex AI PublisherModel entry."""
+    name = publisher_model.get("name", "")
+    publisher_path = f"publishers/{VERTEX_ANTHROPIC_PUBLISHER}/models/"
+    if publisher_path not in name:
+        return None
+
+    model_id = name.split(publisher_path)[-1]
+    if "@" in model_id:
+        return model_id
+
+    version_id = publisher_model.get("versionId")
+    if version_id:
+        return f"{model_id}@{version_id}"
+    return model_id
+
+
+def fetch_vertex_claude_models() -> List[str]:
+    """Ask Vertex AI which Claude (Anthropic publisher) models are available."""
+    credentials, _ = get_adc_credentials()
+    if credentials is None:
+        return []
+
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+
+    if not credentials.valid:
+        credentials.refresh(GoogleAuthRequest())
+
+    location = get_vertex_location()
+    url = f"https://{get_vertex_api_host(location)}/v1beta1/publishers/{VERTEX_ANTHROPIC_PUBLISHER}/models"
+    token_type = "Bearer"
+    headers = {"Authorization": f"{token_type} {credentials.token}"}
+
+    project = get_vertex_project()
+    if project:
+        # Required for user (as opposed to service account) credentials
+        headers["x-goog-user-project"] = project
+
+    params: Dict[str, Any] = {"pageSize": 200, "listAllVersions": True}
+    models: List[str] = []
+
+    with httpx.Client(timeout=10.0) as client:
+        while True:
+            response = client.get(url, headers=headers, params=params)
+            response.raise_for_status()
+            payload = response.json()
+
+            for publisher_model in payload.get("publisherModels", []):
+                model_id = publisher_model_to_model_id(publisher_model)
+                if model_id and model_id not in models:
+                    models.append(model_id)
+
+            next_page_token = payload.get("nextPageToken")
+            if not next_page_token:
+                break
+            params["pageToken"] = next_page_token
+
+    return models
+
+
+def get_vertex_claude_models(force_refresh: bool = False) -> List[str]:
+    """Return the Claude models that can be served from Vertex AI.
+
+    The list is discovered dynamically from the Vertex AI publisher API using
+    ADC. If that is not possible (no credentials, no permissions, offline, ...)
+    it falls back to the models LiteLLM knows about, and finally to a static
+    list.
+    """
+    now = time.time()
+    if (
+        not force_refresh
+        and _vertex_claude_models_cache["models"]
+        and now < _vertex_claude_models_cache["expires_at"]
+    ):
+        return _vertex_claude_models_cache["models"]
+
+    models: List[str] = []
+    try:
+        models = fetch_vertex_claude_models()
+        if models:
+            logger.debug(
+                f"Discovered {len(models)} Claude models on Vertex AI ({get_vertex_location()})"
+            )
+    except Exception as e:
+        logger.warning(
+            f"Could not list Claude models from Vertex AI, falling back to known models: {e}"
+        )
+
+    if not models:
+        models = [
+            model
+            for model in getattr(litellm, "vertex_anthropic_models", [])
+            if model.startswith("claude")
+        ]
+
+    if not models:
+        models = list(FALLBACK_VERTEX_CLAUDE_MODELS)
+
+    _vertex_claude_models_cache["models"] = models
+    _vertex_claude_models_cache["expires_at"] = now + VERTEX_MODELS_CACHE_TTL
+    return models
+
+
+def split_model_version(model_id: str) -> tuple:
+    """Split a Vertex model id into its base name and version."""
+    base, _, version = model_id.partition("@")
+    return base, version
+
+
+def anthropic_to_vertex_model_id(model_name: str) -> str:
+    """Translate an Anthropic model id into the Vertex AI `model@version` form."""
+    if "@" in model_name:
+        return model_name
+
+    if model_name.endswith("-latest"):
+        return model_name[: -len("-latest")]
+
+    match = CLAUDE_VERSION_SUFFIX_PATTERN.match(model_name)
+    if match:
+        return f"{match.group('base')}@{match.group('version')}"
+
+    return model_name
+
+
+def latest_vertex_model(models: List[str]) -> Optional[str]:
+    """Pick the newest model id from a list of Vertex model ids."""
+    if not models:
+        return None
+    return sorted(models, key=split_model_version)[-1]
+
+
+def resolve_vertex_claude_model(model_name: str) -> Optional[str]:
+    """Return the Vertex AI model id serving the requested Claude model.
+
+    Falls back to the newest available version of the same model when the exact
+    requested version is not offered by Vertex AI.
+    """
+    if not model_name:
+        return None
+
+    available = get_vertex_claude_models()
+    candidate = anthropic_to_vertex_model_id(strip_provider_prefix(model_name))
+    base, version = split_model_version(candidate)
+
+    if version and candidate in available:
+        return candidate
+
+    # Vertex AI expects a versioned model id, so prefer the newest version of
+    # the requested model over its unversioned alias
+    same_model = [model for model in available if split_model_version(model)[0] == base]
+    if same_model:
+        return latest_vertex_model(same_model)
+
+    return candidate if candidate in available else None
+
+
+def default_vertex_claude_model(family: str) -> Optional[str]:
+    """Return the newest Vertex AI Claude model of a family (sonnet/haiku/opus)."""
+    available = get_vertex_claude_models()
+    return latest_vertex_model([model for model in available if family in model])
+
+
+def strip_provider_prefix(model_name: str) -> str:
+    """Remove any known provider prefix from a model name."""
+    for prefix in ("anthropic/", "openai/", "gemini/", "vertex_ai/", "vertex/"):
+        if model_name.startswith(prefix):
+            return model_name[len(prefix) :]
+    return model_name
+
+
+def get_claude_model_family(model_name: str) -> Optional[str]:
+    """Return the Claude family (opus/sonnet/haiku) of a model name, if any."""
+    lowered = model_name.lower()
+    for family in CLAUDE_MODEL_FAMILIES:
+        if family in lowered:
+            return family
+    return None
+
+
+def map_claude_model_to_vertex(clean_model: str) -> str:
+    """Map an incoming Claude model name to a `vertex_ai/` model.
+
+    Explicitly configured BIG_MODEL/SMALL_MODEL values win, then the requested
+    model itself (so Claude Code keeps using the model it asked for), then the
+    newest model of the same family that Vertex AI offers.
+    """
+    family = get_claude_model_family(clean_model)
+
+    configured = SMALL_MODEL if family == "haiku" else BIG_MODEL
+    resolved = resolve_vertex_claude_model(configured)
+
+    if resolved is None:
+        resolved = resolve_vertex_claude_model(clean_model)
+
+    if resolved is None and family:
+        resolved = default_vertex_claude_model(family)
+
+    if resolved is None:
+        # Let Vertex AI report the problem with the requested model
+        resolved = anthropic_to_vertex_model_id(clean_model)
+        logger.warning(
+            f"⚠️ No Claude model on Vertex AI matched '{clean_model}'. Using '{resolved}' as is."
+        )
+
+    return f"vertex_ai/{resolved}"
+
+
+def map_model_name(model_name: str) -> str:
+    """Apply the proxy's provider/model mapping rules to a requested model."""
+    clean_v = strip_provider_prefix(model_name)
+
+    # Explicit vertex_ai/ (or vertex/) requests always go to Vertex AI
+    if model_name.startswith(("vertex_ai/", "vertex/")):
+        resolved = resolve_vertex_claude_model(clean_v) or anthropic_to_vertex_model_id(
+            clean_v
+        )
+        return f"vertex_ai/{resolved}"
+
+    if PREFERRED_PROVIDER == "anthropic":
+        # Don't remap to big/small models, just add the prefix
+        return f"anthropic/{clean_v}"
+
+    if PREFERRED_PROVIDER == "vertex" and (
+        clean_v.lower().startswith("claude") or get_claude_model_family(clean_v)
+    ):
+        return map_claude_model_to_vertex(clean_v)
+
+    # Map Haiku to SMALL_MODEL based on provider preference
+    if "haiku" in clean_v.lower():
+        if PREFERRED_PROVIDER == "google" and SMALL_MODEL in GEMINI_MODELS:
+            return f"gemini/{SMALL_MODEL}"
+        return f"openai/{SMALL_MODEL}"
+
+    # Map Sonnet to BIG_MODEL based on provider preference
+    if "sonnet" in clean_v.lower():
+        if PREFERRED_PROVIDER == "google" and BIG_MODEL in GEMINI_MODELS:
+            return f"gemini/{BIG_MODEL}"
+        return f"openai/{BIG_MODEL}"
+
+    # Add prefixes to non-mapped models if they match known lists
+    if clean_v in GEMINI_MODELS and not model_name.startswith("gemini/"):
+        return f"gemini/{clean_v}"
+    if clean_v in OPENAI_MODELS and not model_name.startswith("openai/"):
+        return f"openai/{clean_v}"
+
+    return model_name
 
 
 # Helper function to clean schema for Gemini
@@ -229,65 +564,20 @@ class MessagesRequest(BaseModel):
     @field_validator("model")
     def validate_model_field(cls, v, info):  # Renamed to avoid conflict
         original_model = v
-        new_model = v  # Default to original value
 
         logger.debug(
             f"📋 MODEL VALIDATION: Original='{original_model}', Preferred='{PREFERRED_PROVIDER}', BIG='{BIG_MODEL}', SMALL='{SMALL_MODEL}'"
         )
 
-        # Remove provider prefixes for easier matching
-        clean_v = v
-        if clean_v.startswith("anthropic/"):
-            clean_v = clean_v[10:]
-        elif clean_v.startswith("openai/"):
-            clean_v = clean_v[7:]
-        elif clean_v.startswith("gemini/"):
-            clean_v = clean_v[7:]
+        new_model = map_model_name(v)
 
-        # --- Mapping Logic --- START ---
-        mapped = False
-        if PREFERRED_PROVIDER == "anthropic":
-            # Don't remap to big/small models, just add the prefix
-            new_model = f"anthropic/{clean_v}"
-            mapped = True
-
-        # Map Haiku to SMALL_MODEL based on provider preference
-        elif "haiku" in clean_v.lower():
-            if PREFERRED_PROVIDER == "google" and SMALL_MODEL in GEMINI_MODELS:
-                new_model = f"gemini/{SMALL_MODEL}"
-                mapped = True
-            else:
-                new_model = f"openai/{SMALL_MODEL}"
-                mapped = True
-
-        # Map Sonnet to BIG_MODEL based on provider preference
-        elif "sonnet" in clean_v.lower():
-            if PREFERRED_PROVIDER == "google" and BIG_MODEL in GEMINI_MODELS:
-                new_model = f"gemini/{BIG_MODEL}"
-                mapped = True
-            else:
-                new_model = f"openai/{BIG_MODEL}"
-                mapped = True
-
-        # Add prefixes to non-mapped models if they match known lists
-        elif not mapped:
-            if clean_v in GEMINI_MODELS and not v.startswith("gemini/"):
-                new_model = f"gemini/{clean_v}"
-                mapped = True  # Technically mapped to add prefix
-            elif clean_v in OPENAI_MODELS and not v.startswith("openai/"):
-                new_model = f"openai/{clean_v}"
-                mapped = True  # Technically mapped to add prefix
-        # --- Mapping Logic --- END ---
-
-        if mapped:
+        if new_model != original_model:
             logger.debug(f"📌 MODEL MAPPING: '{original_model}' ➡️ '{new_model}'")
-        else:
+        elif not v.startswith(("openai/", "gemini/", "anthropic/", "vertex_ai/")):
             # If no mapping occurred and no prefix exists, log warning or decide default
-            if not v.startswith(("openai/", "gemini/", "anthropic/")):
-                logger.warning(
-                    f"⚠️ No prefix or mapping rule for model: '{original_model}'. Using as is."
-                )
-            new_model = v  # Ensure we return the original if no rule applied
+            logger.warning(
+                f"⚠️ No prefix or mapping rule for model: '{original_model}'. Using as is."
+            )
 
         # Store the original model in the values dictionary
         values = info.data
@@ -308,63 +598,21 @@ class TokenCountRequest(BaseModel):
 
     @field_validator("model")
     def validate_model_token_count(cls, v, info):  # Renamed to avoid conflict
-        # Use the same logic as MessagesRequest validator
-        # NOTE: Pydantic validators might not share state easily if not class methods
-        # Re-implementing the logic here for clarity, could be refactored
+        # Use the same mapping logic as the MessagesRequest validator
         original_model = v
-        new_model = v  # Default to original value
 
         logger.debug(
             f"📋 TOKEN COUNT VALIDATION: Original='{original_model}', Preferred='{PREFERRED_PROVIDER}', BIG='{BIG_MODEL}', SMALL='{SMALL_MODEL}'"
         )
 
-        # Remove provider prefixes for easier matching
-        clean_v = v
-        if clean_v.startswith("anthropic/"):
-            clean_v = clean_v[10:]
-        elif clean_v.startswith("openai/"):
-            clean_v = clean_v[7:]
-        elif clean_v.startswith("gemini/"):
-            clean_v = clean_v[7:]
+        new_model = map_model_name(v)
 
-        # --- Mapping Logic --- START ---
-        mapped = False
-        # Map Haiku to SMALL_MODEL based on provider preference
-        if "haiku" in clean_v.lower():
-            if PREFERRED_PROVIDER == "google" and SMALL_MODEL in GEMINI_MODELS:
-                new_model = f"gemini/{SMALL_MODEL}"
-                mapped = True
-            else:
-                new_model = f"openai/{SMALL_MODEL}"
-                mapped = True
-
-        # Map Sonnet to BIG_MODEL based on provider preference
-        elif "sonnet" in clean_v.lower():
-            if PREFERRED_PROVIDER == "google" and BIG_MODEL in GEMINI_MODELS:
-                new_model = f"gemini/{BIG_MODEL}"
-                mapped = True
-            else:
-                new_model = f"openai/{BIG_MODEL}"
-                mapped = True
-
-        # Add prefixes to non-mapped models if they match known lists
-        elif not mapped:
-            if clean_v in GEMINI_MODELS and not v.startswith("gemini/"):
-                new_model = f"gemini/{clean_v}"
-                mapped = True  # Technically mapped to add prefix
-            elif clean_v in OPENAI_MODELS and not v.startswith("openai/"):
-                new_model = f"openai/{clean_v}"
-                mapped = True  # Technically mapped to add prefix
-        # --- Mapping Logic --- END ---
-
-        if mapped:
+        if new_model != original_model:
             logger.debug(f"📌 TOKEN COUNT MAPPING: '{original_model}' ➡️ '{new_model}'")
-        else:
-            if not v.startswith(("openai/", "gemini/", "anthropic/")):
-                logger.warning(
-                    f"⚠️ No prefix or mapping rule for token count model: '{original_model}'. Using as is."
-                )
-            new_model = v  # Ensure we return the original if no rule applied
+        elif not v.startswith(("openai/", "gemini/", "anthropic/", "vertex_ai/")):
+            logger.warning(
+                f"⚠️ No prefix or mapping rule for token count model: '{original_model}'. Using as is."
+            )
 
         # Store the original model in the values dictionary
         values = info.data
@@ -735,11 +983,7 @@ def convert_litellm_to_anthropic(
     # Enhanced response extraction with better error handling
     try:
         # Get the clean model name to check capabilities
-        clean_model = original_request.model
-        if clean_model.startswith("anthropic/"):
-            clean_model = clean_model[len("anthropic/") :]
-        elif clean_model.startswith("openai/"):
-            clean_model = clean_model[len("openai/") :]
+        clean_model = strip_provider_prefix(original_request.model)
 
         # Check if this is a Claude model (which supports content blocks)
         is_claude_model = clean_model.startswith("claude-")
@@ -1227,11 +1471,7 @@ async def create_message(request: MessagesRequest, raw_request: Request):
             display_model = display_model.split("/")[-1]
 
         # Clean model name for capability check
-        clean_model = request.model
-        if clean_model.startswith("anthropic/"):
-            clean_model = clean_model[len("anthropic/") :]
-        elif clean_model.startswith("openai/"):
-            clean_model = clean_model[len("openai/") :]
+        clean_model = strip_provider_prefix(request.model)
 
         logger.debug(
             f"📊 PROCESSING REQUEST: Model={request.model}, Stream={request.stream}"
@@ -1251,13 +1491,18 @@ async def create_message(request: MessagesRequest, raw_request: Request):
                 )
             else:
                 logger.debug(f"Using OpenAI API key for model: {request.model}")
+        elif request.model.startswith("vertex_ai/"):
+            # Claude (and other Vertex AI models) served with ADC - no API key needed
+            apply_vertex_credentials(litellm_request)
+            logger.debug(
+                f"Using Vertex AI ADC with project={get_vertex_project()}, location={get_vertex_location()} and model: {request.model}"
+            )
         elif request.model.startswith("gemini/"):
             if USE_VERTEX_AUTH:
-                litellm_request["vertex_project"] = VERTEX_PROJECT
-                litellm_request["vertex_location"] = VERTEX_LOCATION
+                apply_vertex_credentials(litellm_request)
                 litellm_request["custom_llm_provider"] = "vertex_ai"
                 logger.debug(
-                    f"Using Gemini ADC with project={VERTEX_PROJECT}, location={VERTEX_LOCATION} and model: {request.model}"
+                    f"Using Gemini ADC with project={get_vertex_project()}, location={get_vertex_location()} and model: {request.model}"
                 )
             else:
                 litellm_request["api_key"] = GEMINI_API_KEY
@@ -1576,11 +1821,7 @@ async def count_tokens(request: TokenCountRequest, raw_request: Request):
             display_model = display_model.split("/")[-1]
 
         # Clean model name for capability check
-        clean_model = request.model
-        if clean_model.startswith("anthropic/"):
-            clean_model = clean_model[len("anthropic/") :]
-        elif clean_model.startswith("openai/"):
-            clean_model = clean_model[len("openai/") :]
+        clean_model = strip_provider_prefix(request.model)
 
         # Convert the messages to a format LiteLLM can understand
         converted_request = convert_anthropic_to_litellm(
@@ -1640,6 +1881,55 @@ async def count_tokens(request: TokenCountRequest, raw_request: Request):
         error_traceback = traceback.format_exc()
         logger.error(f"Error counting tokens: {str(e)}\n{error_traceback}")
         raise HTTPException(status_code=500, detail=f"Error counting tokens: {str(e)}")
+
+
+@app.get("/v1/models")
+async def list_models():
+    """List the models this proxy can serve, in Anthropic's list models format.
+
+    Claude models are discovered dynamically from Vertex AI when
+    PREFERRED_PROVIDER=vertex, so newly released models are picked up without
+    changing the proxy.
+    """
+    model_ids: List[str] = []
+
+    if PREFERRED_PROVIDER == "vertex":
+        # Claude models served from Vertex AI (discovered dynamically)
+        model_ids.extend(get_vertex_claude_models())
+    else:
+        if PREFERRED_PROVIDER == "anthropic":
+            model_ids.extend(getattr(litellm, "anthropic_models", []))
+        elif PREFERRED_PROVIDER == "google":
+            model_ids.extend(GEMINI_MODELS)
+        else:
+            model_ids.extend(OPENAI_MODELS)
+
+        # The models haiku/sonnet requests are mapped to are always available
+        for configured_model in (BIG_MODEL, SMALL_MODEL):
+            if configured_model and configured_model not in model_ids:
+                model_ids.append(configured_model)
+
+    data = []
+    for model_id in model_ids:
+        base, version = split_model_version(model_id)
+        created_at = None
+        if len(version) == 8 and version.isdigit():
+            created_at = f"{version[0:4]}-{version[4:6]}-{version[6:8]}T00:00:00Z"
+        data.append(
+            {
+                "type": "model",
+                "id": model_id,
+                "display_name": base,
+                "created_at": created_at,
+            }
+        )
+
+    return {
+        "data": data,
+        "has_more": False,
+        "first_id": data[0]["id"] if data else None,
+        "last_id": data[-1]["id"] if data else None,
+    }
 
 
 @app.get("/")
